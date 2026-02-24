@@ -1,6 +1,7 @@
 import crypto from "crypto";
 
-const WEBHOOK_URL = process.env.WEBHOOK_URL || "http://localhost:3001/api/slack/events";
+const WEBHOOK_URL =
+  process.env.WEBHOOK_URL || "http://localhost:3000/api/slack/events";
 
 function getSigningSecret(): string {
   const secret = process.env.SLACK_SIGNING_SECRET;
@@ -13,13 +14,22 @@ function getSigningSecret(): string {
 
 function generateSlackSignature(body: string, timestamp: string): string {
   const sigBaseString = `v0:${timestamp}:${body}`;
-  const signature =
+  return (
     "v0=" +
     crypto
       .createHmac("sha256", getSigningSecret())
       .update(sigBaseString, "utf8")
-      .digest("hex");
-  return signature;
+      .digest("hex")
+  );
+}
+
+async function getResponseBody(response: Response): Promise<unknown> {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 async function testUrlVerification() {
@@ -43,12 +53,17 @@ async function testUrlVerification() {
     body,
   });
 
-  const result = await response.json();
+  const result = await getResponseBody(response);
+  const challenge =
+    typeof result === "object" && result !== null
+      ? (result as { challenge?: string }).challenge
+      : undefined;
+
   console.log("Status:", response.status);
   console.log("Response:", JSON.stringify(result, null, 2));
   console.log(
     "✅ URL verification:",
-    result.challenge === "test-challenge-12345" ? "PASSED" : "FAILED"
+    challenge === "test-challenge-12345" ? "PASSED" : "FAILED"
   );
   console.log();
 }
@@ -59,6 +74,7 @@ async function testAppMention() {
   const eventTs = `${Date.now() / 1000}`;
   const body = JSON.stringify({
     type: "event_callback",
+    team_id: "T123456",
     event_id: "Ev123456",
     event: {
       type: "app_mention",
@@ -87,20 +103,20 @@ async function testAppMention() {
     body,
   });
 
-  const result = await response.json();
+  const result = await getResponseBody(response);
+  const accepted =
+    response.status === 200 &&
+    (result === "ok" ||
+      (typeof result === "object" && result !== null && "ok" in result));
+
   console.log("Status:", response.status);
   console.log("Response:", JSON.stringify(result, null, 2));
-  console.log(
-    "✅ App mention acknowledged:",
-    response.status === 200 && result.ok ? "PASSED" : "FAILED"
-  );
+  console.log("✅ App mention acknowledged:", accepted ? "PASSED" : "FAILED");
   console.log();
   console.log(
     "Note: The actual AI response will be processed in the background."
   );
-  console.log(
-    "Check the server logs to see the agent processing and any Slack API calls."
-  );
+  console.log("Check server logs for downstream Slack API/agent execution.");
 }
 
 async function testInvalidSignature() {
@@ -123,7 +139,7 @@ async function testInvalidSignature() {
     body,
   });
 
-  const result = await response.json();
+  const result = await getResponseBody(response);
   console.log("Status:", response.status);
   console.log("Response:", JSON.stringify(result, null, 2));
   console.log(
