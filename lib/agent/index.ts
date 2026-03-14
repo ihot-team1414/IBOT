@@ -1,15 +1,14 @@
 import { generateText, stepCountIs, UserContent } from "ai";
 import { anthropic } from "@ai-sdk/anthropic";
 import {
-  slackSearchTool,
-  slackChannelHistoryTool,
-  slackListChannelsTool,
-} from "./tools/slack-search";
-import { webSearchTool, webScrapeTool } from "./tools/web-search";
-import { youtubeVideoTool } from "./tools/youtube-video";
-import { tbaTools } from "./tools/tba";
-import { createTeamFilesToolWithMemory } from "./tools/team-files";
-import { saveFilesystemState } from "@/lib/memory";
+  type SkillFactory,
+  type ResolvedSkill,
+  defaultSkills,
+  resolveSkills,
+  aggregateTools,
+  aggregateSystemPrompts,
+  cleanupSkills,
+} from "./skills";
 import {
   generateRunId,
   logAgentRun,
@@ -706,6 +705,8 @@ export interface AgentConfig {
   teamId: string;
   images?: ImageAttachment[];
   metadata?: RunMetadata;
+  /** Override the default set of skills loaded for this run */
+  skills?: SkillFactory[];
 }
 
 export async function runAgent(
@@ -713,16 +714,24 @@ export async function runAgent(
   context: string,
   config: AgentConfig
 ): Promise<string> {
-  // Generate unique run ID for observability
   const runId = generateRunId();
   const startTime = Date.now();
 
-  // 1. Create tool with memory (loads state from Convex)
-  const { tools: teamFilesTools, getFiles } = await createTeamFilesToolWithMemory({
+  // 1. Resolve skills (loads tools, state, etc.)
+  const skillFactories = config.skills ?? defaultSkills;
+  const skills: ResolvedSkill[] = await resolveSkills(skillFactories, {
     teamId: config.teamId,
   });
 
-  // Log the start of the run (include image count in prompt if present)
+  const tools = aggregateTools(skills);
+  const skillSystemPrompt = aggregateSystemPrompts(skills);
+
+  console.log(
+    "[Agent] Resolved skills:",
+    skills.map((s) => `${s.name} (${Object.keys(s.tools).length} tools)`).join(", ")
+  );
+
+  // Log the start of the run
   const imageCount = config.images?.length || 0;
   const promptWithImageInfo =
     imageCount > 0 ? `${prompt}\n\n[${imageCount} image(s) attached]` : prompt;
@@ -736,7 +745,6 @@ export async function runAgent(
       ? `Here is the recent conversation context:\n\n${context}\n\n---\n\nUser's request: ${prompt}`
       : prompt;
 
-    // Build multimodal content if images are present
     let userContent: UserContent;
     if (config.images && config.images.length > 0) {
       userContent = [
@@ -746,44 +754,40 @@ export async function runAgent(
           .map((img) => ({
             type: "image" as const,
             image: img.base64!,
-            mimeType: img.mimeType as "image/jpeg" | "image/png" | "image/gif" | "image/webp",
+            mimeType: img.mimeType as
+              | "image/jpeg"
+              | "image/png"
+              | "image/gif"
+              | "image/webp",
           })),
       ];
     } else {
       userContent = textPrompt;
     }
 
-    // 2. Run the agent
+    // 2. Build system prompt: base personality + skill-contributed segments
+    const systemPrompt = skillSystemPrompt
+      ? `${getSystemPrompt()}\n\n${skillSystemPrompt}`
+      : getSystemPrompt();
+
+    // 3. Run the agent
     const result = await generateText({
       model: anthropic("claude-sonnet-4-5"),
-      system: getSystemPrompt(),
+      system: systemPrompt,
       messages: [{ role: "user", content: userContent }],
-      tools: {
-        teamFiles: teamFilesTools.bash,
-        slackSearch: slackSearchTool,
-        slackChannelHistory: slackChannelHistoryTool,
-        slackListChannels: slackListChannelsTool,
-        webSearch: webSearchTool,
-        webScrape: webScrapeTool,
-        youtubeVideo: youtubeVideoTool,
-        ...tbaTools,
-      },
+      tools,
       stopWhen: stepCountIs(30),
     });
 
-    // 3. Log all steps from the result
+    // 4. Log all steps from the result
     let stepIndex = 0;
     for (const step of result.steps) {
-      // Log tool calls
       if (step.toolCalls && step.toolCalls.length > 0) {
         for (const toolCall of step.toolCalls) {
-          // Debug: log the actual structure
-          console.log("[Agent] Tool call structure:", JSON.stringify(toolCall, null, 2));
-          
-          // The AI SDK tool call has args directly on the object
           const args = (toolCall as Record<string, unknown>).args;
-          const toolCallId = (toolCall as Record<string, unknown>).toolCallId as string;
-          
+          const toolCallId = (toolCall as Record<string, unknown>)
+            .toolCallId as string;
+
           await logAgentStep(runId, stepIndex++, {
             type: "tool_call",
             toolName: toolCall.toolName,
@@ -793,16 +797,12 @@ export async function runAgent(
         }
       }
 
-      // Log tool results
       if (step.toolResults && step.toolResults.length > 0) {
         for (const toolResult of step.toolResults) {
-          // Debug: log the actual structure
-          console.log("[Agent] Tool result structure:", JSON.stringify(toolResult, null, 2));
-          
-          // The AI SDK tool result has result directly on the object
           const result = (toolResult as Record<string, unknown>).result;
-          const toolCallId = (toolResult as Record<string, unknown>).toolCallId as string;
-          
+          const toolCallId = (toolResult as Record<string, unknown>)
+            .toolCallId as string;
+
           await logAgentStep(runId, stepIndex++, {
             type: "tool_result",
             toolName: toolResult.toolName,
@@ -812,7 +812,6 @@ export async function runAgent(
         }
       }
 
-      // Log text output
       if (step.text) {
         await logAgentStep(runId, stepIndex++, {
           type: "text",
@@ -821,28 +820,22 @@ export async function runAgent(
       }
     }
 
-    const response = result.text || "I wasn't able to generate a response. Please try again.";
+    const response =
+      result.text ||
+      "I wasn't able to generate a response. Please try again.";
     const durationMs = Date.now() - startTime;
 
-    // 4. Mark run as completed
+    // 5. Mark run as completed
     await completeAgentRun(runId, response, stepIndex, durationMs);
 
     return response;
   } catch (error) {
-    // Log the failure
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorMessage =
+      error instanceof Error ? error.message : String(error);
     await failAgentRun(runId, errorMessage);
     throw error;
   } finally {
-    // 5. Save state after run (even if there was an error)
-    console.log("[Agent] Finally block - saving state for team:", config.teamId);
-    try {
-      const currentFiles = await getFiles();
-      console.log("[Agent] Got files from sandbox:", Object.keys(currentFiles));
-      await saveFilesystemState(config.teamId, currentFiles);
-      console.log("[Agent] State saved successfully");
-    } catch (saveError) {
-      console.error("[Agent] Failed to save filesystem state:", saveError);
-    }
+    // 6. Run skill cleanup (persists state, releases resources)
+    await cleanupSkills(skills);
   }
 }
